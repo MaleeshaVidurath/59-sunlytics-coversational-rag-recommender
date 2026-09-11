@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 from api.dependencies import get_memory_pipeline, get_rag_pipeline
-from memory.core.rl_signal_collector import get_rl_collector, LABEL_NAME_TO_ID
 from api.latency_logger import determine_tier, compute_response_status, log_turn
 
 
@@ -236,10 +235,6 @@ def _normalize_member_response(data: dict, source: str = "") -> dict:
             "hallucination_score": 0.0,
             "flagged_sentences":   [],
             "attempt_count":       1,
-            "contradiction_found": False,
-            "contradiction_count": 0,
-            "contradictions":      [],
-            "revisions":           [],
             "product_ids":         [],
             "product_names":       [],
             "action":              data.get("action", ""),
@@ -255,10 +250,6 @@ def _normalize_member_response(data: dict, source: str = "") -> dict:
         "hallucination_score": data.get("hallucination_score", 0.0),
         "flagged_sentences":   data.get("flagged_sentences", []),
         "attempt_count":       data.get("attempt_count", 1),
-        "contradiction_found": data.get("contradiction_found", False),
-        "contradiction_count": data.get("contradiction_count", 0),
-        "contradictions":      data.get("contradictions", []),
-        "revisions":           data.get("revisions", []),
         "product_ids":         data.get("product_ids") or [i["article_id"] for i in remapped_items if i["article_id"]],
         "product_names":       data.get("product_names") or [i["name"] for i in remapped_items if i["name"]],
         "action":              data.get("action", ""),
@@ -281,10 +272,6 @@ def _member_unavailable_response(member_label: str, pipeline_output: dict) -> di
         "hallucination_flag":  False,
         "hallucination_score": 0.0,
         "attempt_count":       1,
-        "contradiction_found": False,
-        "contradiction_count": 0,
-        "contradictions":      [],
-        "revisions":           [],
         "cse":                 pipeline_output.get("cse", {}),
         "recommendation_id":   None,
         "turn_id":             pipeline_output.get("turn_id", ""),
@@ -445,8 +432,6 @@ async def chat(req: ChatRequest,
       product_ids:           Article IDs mentioned
       product_names:         Product names mentioned
       hallucination_flag:    True if unresolved hallucination
-      contradiction_found:   True if contradiction was detected and fixed
-      contradiction_count:   Number of contradictions found
     """
     # Identity comes from the verified access token, never from the payload.
     # A self-registered account has no H&M persona, so customer_id is empty and
@@ -572,31 +557,6 @@ async def chat(req: ChatRequest,
                 return _member_unavailable_response("M1 · Graph RAG", pipeline_output)
             _member_rag_result = _normalize_member_response(_m1_resp, "m1")
 
-        # ── Store classifier_input in the turn document ───────────────────
-        # Stores the [SEP]-joined DistilBERT input so rl_routes.py can
-        # retrieve it when user clicks 👍 or 👎.
-        # We store on the USER turn using pipeline_output turn_id.
-        # We also patch the recommendation document with the user_turn_id
-        # so rl_routes.py can find it via recommendation_id → user_turn_id.
-        _user_turn_id     = pipeline_output.get("turn_id", "")
-        _classifier_input = pipeline_output.get("classifier_input", "")
-        if _user_turn_id and _classifier_input:
-            try:
-                from memory.db.mongo import get_db as _get_db_ci
-                _db_ci = _get_db_ci()
-                # Store classifier_input on the user turn
-                await _db_ci.turns.update_one(
-                    {"turn_id": _user_turn_id},
-                    {"$set": {"classifier_input": _classifier_input}}
-                )
-                # Also update embedded turns in session document
-                await _db_ci.sessions.update_one(
-                    {"turns.turn_id": _user_turn_id},
-                    {"$set": {"turns.$.classifier_input": _classifier_input}}
-                )
-            except Exception as _ci_err:
-                pass
-
         # Step 2: Text RAG — M3 only. M1/M2 already produced their result above.
         if _member_rag_result is not None:
             rag_result = _member_rag_result
@@ -646,11 +606,10 @@ async def chat(req: ChatRequest,
             response_status = compute_response_status(rag_result),
         )
 
-        # ── Retrieve recommendation_id and patch user_turn_id ─────────────
-        # store_response() saves recommendation linked to the BOT turn.
-        # We also patch user_turn_id onto the recommendation so that
-        # rl_routes.py can find the user turn (with classifier_input)
-        # when the user clicks 👍 or 👎.
+        # ── Retrieve the recommendation_id for this turn ──────────────────
+        # store_response() saves the recommendation linked to the BOT turn;
+        # this reads back its id so the response can name which recommendation
+        # the turn produced.
         _rec_id = None
         if rag_result.get("action") == "catalog_search" and rag_result.get("items_recommended"):
             try:
@@ -666,12 +625,6 @@ async def chat(req: ChatRequest,
                 )
                 if _latest_rec:
                     _rec_id = _latest_rec.get("recommendation_id")
-                    _user_turn_id_for_rec = pipeline_output.get("turn_id", "")
-                    if _user_turn_id_for_rec and _rec_id:
-                        await _db_inner[_recs_coll].update_one(
-                            {"recommendation_id": _rec_id},
-                            {"$set": {"user_turn_id": _user_turn_id_for_rec}}
-                        )
             except Exception as _rec_err:
                 pass
         # Extract items for product cards
@@ -704,53 +657,6 @@ async def chat(req: ChatRequest,
                 })
 
 
-        # ── Collect implicit RL signal (next-turn behaviour) ──────────────
-        # This fires silently — never affects the response to the user.
-        # Looks at what label the user just sent vs what the PREVIOUS turn predicted.
-        # Example: if last turn was REFINEMENT and this turn is SELECTION_REFERENCE
-        # → the refinement worked → reward +0.7 stored in rl_experiences collection.
-        try:
-            from memory.db.mongo import get_db as _get_db
-            _db  = _get_db()
-            _rl  = get_rl_collector()
-
-            _session_id = pipeline_output.get("session_id", "")
-            _user_id    = pipeline_output.get("user_id", "")
-            _cur_label  = pipeline_output.get("label", "")
-
-            # Turns are stored embedded in the session document (not in a
-            # separate turns collection) — load from db.sessions directly.
-            _sess_doc  = await _db.sessions.find_one({"session_id": _session_id})
-            _user_turns = []
-            if _sess_doc:
-                _user_turns = [
-                    t for t in _sess_doc.get("turns", [])
-                    if t.get("role") == "user"
-                ]
-                # list is chronological (oldest first); we need last 2
-
-            if len(_user_turns) >= 2:
-                _prev_turn = _user_turns[-2]   # second-to-last user turn
-                _prev_cls  = _prev_turn.get("classification") or {}
-                _prev_lbl  = _prev_cls.get("label", "")
-                if _prev_lbl:
-                    import asyncio as _aio
-                    _aio.ensure_future(_rl.collect_implicit_signal(
-                        session_id=      _session_id,
-                        user_id=         _user_id,
-                        prev_turn_id=    _prev_turn.get("turn_id", ""),
-                        prev_label=      _prev_lbl,
-                        prev_input_text= _prev_turn.get("classifier_input", "") or _prev_turn.get("content", ""),
-                        prev_label_id=   LABEL_NAME_TO_ID.get(_prev_lbl, 0),
-                        prev_strategy=   _prev_cls.get("retrieval_strategy", "FULL"),
-                        prev_confidence= _prev_cls.get("confidence", 0.0),
-                        next_label=      _cur_label,
-                        db=              _db,
-                    ))
-        except Exception as _rl_err:
-            # RL signal collection NEVER breaks the main response
-            pass
-
         return {
             "response_text":       rag_result.get("response_text", ""),
             "session_id":          pipeline_output.get("session_id", ""),
@@ -764,16 +670,8 @@ async def chat(req: ChatRequest,
             "hallucination_flag":  rag_result.get("hallucination_flag", False),
             "hallucination_score": rag_result.get("hallucination_score", 0.0),
             "attempt_count":       rag_result.get("attempt_count", 1),
-            "contradiction_found": rag_result.get("contradiction_found", False),
-            "contradiction_count": rag_result.get("contradiction_count", 0),
-            "contradictions":      rag_result.get("contradictions", []),
-            # Catalogue values that changed since an earlier turn quoted them.
-            # Sent on the live turn so the correction appears immediately; the
-            # session-history endpoint replays the same notices on reload.
-            "revisions":           rag_result.get("revisions", []),
             "cse":                 pipeline_output.get("cse", {}),
-            # ── NEW: recommendation_id for RL explicit feedback ────────────
-            # Frontend uses this to submit 👍/👎 via POST /api/rl/feedback
+            # Identifies which stored recommendation this turn produced.
             "recommendation_id":   _rec_id,
             "turn_id":             pipeline_output.get("turn_id", ""),
         }

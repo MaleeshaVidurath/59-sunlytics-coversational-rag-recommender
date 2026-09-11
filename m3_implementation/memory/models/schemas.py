@@ -284,26 +284,3 @@ class RecommendationDocument(BaseModel):
 
     class Config:
         extra = "allow"
-
-
-# ─── 11. Contradiction Log Entry ──────────────────────────────────────────────
-# Stored in the `contradiction_log` MongoDB collection.
-
-class ContradictionEntry(BaseModel):
-    contradiction_id: str = Field(default_factory=lambda: new_id("contra_"))
-    session_id: str
-    user_id: str
-    detected_at: datetime = Field(default_factory=now_utc)
-
-    old_claim_id: str
-    old_claim_text: str
-    new_claim_text: str
-    article_id: Optional[str] = None
-    attribute: Optional[str] = None
-
-    # DeBERTa-v3 NLI contradiction probability score
-    nli_score: float
-
-    # How was it resolved?
-    resolution: Literal["retract_old", "update_old", "notify_user", "pending"]
-    resolution_explanation: Optional[str] = None

@@ -35,16 +35,7 @@
   /* ── Status ─────────────────────────────────────────────────────────────── */
   --flag: #7c2d2d;                 /* hallucination — a problem */
   --flag-text: #fca5a5;
-  --contra: #2d4a1e;               /* contradiction corrected — resolved */
-  --contra-text: #86efac;
   --tag: #222;
-
-  /* Catalogue revisions are not errors — the message was true when sent — so
-     they read as an informational amber note, distinct from the red
-     hallucination flag and the green contradiction badge. */
-  --revise: #3a2f16;
-  --revise-text: #e0c079;
-  --revise-border: #5c4a22;
 
   --positive: #7ec87e;
   --negative: #f87171;

@@ -3,11 +3,11 @@
 # Single shared DeBERTa-v3 NLI cross-encoder for the whole M3 stack.
 #
 # WHY THIS EXISTS:
-#   Both the turn-local faithfulness check (HallucinationChecker) and the
-#   cross-turn consistency check (ContradictionDetector) need the same
-#   entailment model. Before this module each kept its own module-level
-#   singleton, so `cross-encoder/nli-deberta-v3-base` was loaded into memory
-#   twice (~1.4 GB of duplicated weights) and warmed up twice at first request.
+#   The entailment model is large and slow to warm up, so it is owned by one
+#   module and shared. Callers get the same singleton instead of each keeping
+#   their own, which previously loaded `cross-encoder/nli-deberta-v3-base` into
+#   memory twice (~1.4 GB of duplicated weights) and warmed it up twice.
+#   Current consumer: the turn-local faithfulness check (HallucinationChecker).
 #
 # NLI LABEL ORDER for cross-encoder/nli-deberta-v3-base:
 #   index 0 = CONTRADICTION   index 1 = NEUTRAL   index 2 = ENTAILMENT

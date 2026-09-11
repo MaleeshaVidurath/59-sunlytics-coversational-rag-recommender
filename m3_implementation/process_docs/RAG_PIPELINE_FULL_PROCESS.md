@@ -460,7 +460,7 @@ prompts, and the hallucination checker.
 gift shopper should still see all results — nothing is excluded.
 
 **Full documentation:** see
-[`core/PERSONALIZED_RANKER_PROCESS.md`](core/PERSONALIZED_RANKER_PROCESS.md) for the
+[`PERSONALIZED_RANKER_PROCESS.md`](PERSONALIZED_RANKER_PROCESS.md) for the
 component list, weights, the statistical smoothing the sparse H&M sample requires, and
 the guards that stop a drifted dislike list from distorting results.
 

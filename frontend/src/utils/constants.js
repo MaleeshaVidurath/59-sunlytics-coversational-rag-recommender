@@ -9,7 +9,7 @@ export const MODEL_OPTIONS = [
   {
     id: "m3",
     title: "Member 3 · Conversational RAG",
-    desc: "Text-based RAG with session memory, hallucination checking and contradiction detection.",
+    desc: "Text-based RAG with session memory and hallucination checking.",
     tag: "M3",
   },
   {

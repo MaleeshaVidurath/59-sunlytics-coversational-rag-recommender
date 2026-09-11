@@ -71,7 +71,7 @@ globalThis.fetch = async (url, opts = {}) => {
 
   if (path === "/api/auth/me")   return json(PROFILE);
   if (path === "/api/sessions")  return json({ sessions: [{ session_id: "s1", title: "Chat", selected_model: "m3" }] });
-  if (path === "/api/chat")      return json({ response_text: "hi", session_id: "s1", revisions: [] });
+  if (path === "/api/chat")      return json({ response_text: "hi", session_id: "s1" });
   return json({}, 404);
 };
 

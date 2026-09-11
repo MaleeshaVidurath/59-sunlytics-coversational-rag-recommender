@@ -59,18 +59,6 @@ async def _create_indexes():
     await db.recommendations.create_index("session_id")
     await db.recommendations.create_index([("user_id", 1), ("created_at", -1)])
 
-    # contradiction_log collection — find contradictions by session
-    await db.contradiction_log.create_index("session_id")
-    await db.contradiction_log.create_index([("user_id", 1), ("detected_at", -1)])
-
-    # revision_notices — catalogue values that changed mid-session.
-    # The session history endpoint looks these up by session and then places
-    # each notice under the earlier turns listed in affected_turn_ids, so both
-    # of those fields are indexed.
-    await db.revision_notices.create_index("session_id")
-    await db.revision_notices.create_index("affected_turn_ids")
-    await db.revision_notices.create_index([("user_id", 1), ("detected_at", -1)])
-
     # session_model_locks — one document per session, stores which model was selected.
     # Standalone collection — never touches sessions/users/recommendations.
     # {session_id, selected_model, user_id, locked_at}
@@ -78,26 +66,10 @@ async def _create_indexes():
     await db.session_model_locks.create_index("user_id")
 
     # ── M2 member collections (full set, same structure as M3) ───────────────
-    await db.m2_session_graphs.create_index("session_id", unique=True)
-
-    await db.m2_contradiction_log.create_index("session_id")
-    await db.m2_contradiction_log.create_index([("user_id", 1), ("detected_at", -1)])
-
-    await db.m2_revision_notices.create_index("session_id")
-    await db.m2_revision_notices.create_index("affected_turn_ids")
-
     await db.m2_recommendations.create_index("session_id")
     await db.m2_recommendations.create_index([("user_id", 1), ("created_at", -1)])
 
     # ── M1 member collections (full set, same structure as M3) ───────────────
-    await db.m1_session_graphs.create_index("session_id", unique=True)
-
-    await db.m1_contradiction_log.create_index("session_id")
-    await db.m1_contradiction_log.create_index([("user_id", 1), ("detected_at", -1)])
-
-    await db.m1_revision_notices.create_index("session_id")
-    await db.m1_revision_notices.create_index("affected_turn_ids")
-
     await db.m1_recommendations.create_index("session_id")
     await db.m1_recommendations.create_index([("user_id", 1), ("created_at", -1)])
 
@@ -114,30 +86,15 @@ async def close_mongodb_connection():
 
 # ── Multi-member collection name helpers ─────────────────────────────────────
 # M3 is the backbone and uses the default collection names.
-# M1 and M2 each have their own prefixed session_graphs and contradiction_log
-# so their cross-turn memory never mixes with M3's or each other's.
-# All other collections (users, sessions, recommendations, etc.) remain shared
-# under M3 because M3 is the backbone that owns the session lifecycle.
+# M1 and M2 each write their recommendations to their own prefixed collection
+# so the three members' outputs never mix.
+# All other collections (users, sessions, turns, etc.) remain shared under M3
+# because M3 is the backbone that owns the session lifecycle.
 
 _MEMBER_COLLECTION_MAP: dict[str, dict[str, str]] = {
-    "m3": {
-        "session_graphs":    "session_graphs",
-        "contradiction_log": "contradiction_log",
-        "recommendations":   "recommendations",
-        "revision_notices":  "revision_notices",
-    },
-    "m2": {
-        "session_graphs":    "m2_session_graphs",
-        "contradiction_log": "m2_contradiction_log",
-        "recommendations":   "m2_recommendations",
-        "revision_notices":  "m2_revision_notices",
-    },
-    "m1": {
-        "session_graphs":    "m1_session_graphs",
-        "contradiction_log": "m1_contradiction_log",
-        "recommendations":   "m1_recommendations",
-        "revision_notices":  "m1_revision_notices",
-    },
+    "m3": {"recommendations": "recommendations"},
+    "m2": {"recommendations": "m2_recommendations"},
+    "m1": {"recommendations": "m1_recommendations"},
 }
 
 
@@ -146,13 +103,16 @@ def get_collection_name(base: str, model: str = "m3") -> str:
     Returns the MongoDB collection name for a given base name and model member.
 
     Args:
-        base:  "session_graphs" or "contradiction_log"
+        base:  e.g. "recommendations"
         model: "m3" (default), "m2", or "m1"
 
+    A base name with no per-member mapping is returned unchanged, so shared
+    collections (users, sessions, turns) resolve the same for every member.
+
     Examples:
-        get_collection_name("session_graphs", "m3") → "session_graphs"
-        get_collection_name("session_graphs", "m2") → "m2_session_graphs"
-        get_collection_name("contradiction_log", "m1") → "m1_contradiction_log"
+        get_collection_name("recommendations", "m3") → "recommendations"
+        get_collection_name("recommendations", "m2") → "m2_recommendations"
+        get_collection_name("recommendations", "m1") → "m1_recommendations"
     """
     member_map = _MEMBER_COLLECTION_MAP.get(model, _MEMBER_COLLECTION_MAP["m3"])
     return member_map.get(base, base)

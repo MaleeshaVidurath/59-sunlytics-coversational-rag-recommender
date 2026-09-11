@@ -1,20 +1,15 @@
 # m3_implementation/text_rag/core/assertion_extractor.py
 #
-# Shared response-analysis layer: ONE extraction pass, TWO consumers.
+# Shared response-analysis layer.
 #
 # WHY THIS EXISTS:
-#   The turn-local faithfulness check (HallucinationChecker) and the cross-turn
-#   consistency check (ContradictionDetector) both need the same two things:
+#   The turn-local faithfulness check (HallucinationChecker) needs two things
+#   about every response:
 #     (a) the response split into sentences,
 #     (b) which sentence describes which recommended item.
-#   They used to compute this twice by two different mechanisms — MiniLM
-#   greedy assignment in the checker, a second Groq LLM call in the detector.
-#   That was duplicated work, duplicated latency, and a duplicated failure mode
-#   (the detector silently gave up whenever the Groq free tier rate-limited).
-#
-#   This module owns both steps. The checker imports the sentence splitter and
-#   the item→sentence map; the detector imports those plus `extract_assertions`,
-#   which turns the map into typed (article_id, attribute, value) statements.
+#   This module owns both steps so they are computed once, by one mechanism,
+#   and it additionally exposes `extract_assertions`, which turns the
+#   item→sentence map into typed (article_id, attribute, value) statements.
 #
 # EXTRACTION IS DETERMINISTIC — no LLM call:
 #   price         £-token regex inside the item's own sentence

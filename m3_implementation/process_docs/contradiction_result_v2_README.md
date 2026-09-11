@@ -2,7 +2,7 @@
 
 > **Full explanation of the method** — how the test data is created, what the
 > baselines are and how they work, how scoring is done — is in
-> [`memory/core/CONTRADICTION_DETECTOR_PROCESS.md` §14](../../memory/core/CONTRADICTION_DETECTOR_PROCESS.md).
+> `memory/core/CONTRADICTION_DETECTOR_PROCESS.md` §14 (removed with the component).
 > This file is the results summary.
 
 > **v1's results are not touched by anything in this folder.**

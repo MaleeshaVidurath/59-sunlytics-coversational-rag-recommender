@@ -34,7 +34,7 @@ function EmptyState({ onSuggestion }) {
  */
 export default function MessageList({
   messages, sending, model, awaitingConsent,
-  onFeedback, onConsentYes, onConsentNo, onSuggestion, endRef,
+  onConsentYes, onConsentNo, onSuggestion, endRef,
   error, onDismissError,
 }) {
   const empty = messages.length === 0 && !sending && !error;
@@ -46,7 +46,7 @@ export default function MessageList({
       ) : (
         <>
           {messages.map(msg => (
-            <Message key={msg.id} msg={msg} onFeedback={onFeedback}
+            <Message key={msg.id} msg={msg}
               model={model}
               awaitingConsent={awaitingConsent}
               onConsentYes={onConsentYes}

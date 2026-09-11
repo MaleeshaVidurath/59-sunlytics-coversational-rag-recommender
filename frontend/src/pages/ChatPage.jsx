@@ -16,7 +16,7 @@ import {
 import {
   selectMessages, selectSending, selectAwaitingConsent, selectChatError,
   openSession, startNewChat, sendChatMessage,
-  acceptConsent, declineConsent, rateMessage, chatErrorCleared,
+  acceptConsent, declineConsent, chatErrorCleared,
 } from "../store/slices/chatSlice";
 import { validateMessage } from "../utils/validation";
 
@@ -120,7 +120,6 @@ export default function ChatPage() {
         sending={sending}
         model={model}
         awaitingConsent={awaitingConsent}
-        onFeedback={(msg, rating) => dispatch(rateMessage({ msg, rating, userId: user.user_id }))}
         onConsentYes={async () => { await dispatch(acceptConsent({ model })); refocus(); }}
         onConsentNo={async () => { await dispatch(declineConsent({ model })); refocus(); }}
         onSuggestion={s => { setInput(s); refocus(); }}

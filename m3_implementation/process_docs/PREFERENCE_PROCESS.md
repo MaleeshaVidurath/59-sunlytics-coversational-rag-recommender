@@ -21,7 +21,7 @@ mention_count   = 1         ← how many times mentioned
 decay_weight    = 1.0       ← freshness multiplier (fades over time)
 ```
 
-**Schema file:** [memory/models/schemas.py](models/schemas.py) — `PreferenceEntry` class
+**Schema file:** [memory/models/schemas.py](../memory/models/schemas.py) — `PreferenceEntry` class
 
 ---
 
@@ -60,7 +60,7 @@ Inside MongoDB, each user document (`UserDocument`) has two separate preference 
 - `attribute_preferences` → things the user **likes** (sentiment ≥ 0)
 - `disliked_attributes` → things the user **dislikes** (sentiment < 0)
 
-**Code file:** [memory/core/user_manager.py](core/user_manager.py)
+**Code file:** [memory/core/user_manager.py](../memory/core/user_manager.py)
 
 ---
 
@@ -78,13 +78,13 @@ Preferences are updated after each user turn, depending on the turn type (label)
 
 **Note:** Price entities (`price_max`, `price_min`) are **never saved as preferences** even during INITIAL_REQUEST or REFINEMENT.
 
-**Code file:** [memory/core/enrichment.py](core/enrichment.py) — calls `update_preferences_from_entities()` per label
+**Code file:** [memory/core/enrichment.py](../memory/core/enrichment.py) — calls `update_preferences_from_entities()` per label
 
 ---
 
 ## 5. How Does a Preference Get Created or Updated?
 
-**Code:** `UserManager.update_preferences_from_entities()` in [memory/core/user_manager.py](core/user_manager.py)
+**Code:** `UserManager.update_preferences_from_entities()` in [memory/core/user_manager.py](../memory/core/user_manager.py)
 
 ### For a LIKED attribute (sentiment ≥ 0):
 
@@ -133,7 +133,7 @@ The Redis cache for this user is **deleted** so the next read gets fresh data fr
 
 ## 6. How Does Feedback Update Preferences?
 
-**Code:** `_enrich_feedback()` in [memory/core/enrichment.py](core/enrichment.py)
+**Code:** `_enrich_feedback()` in [memory/core/enrichment.py](../memory/core/enrichment.py)
 
 When user says "I like them" or "I don't like them":
 
@@ -204,7 +204,7 @@ them at the point of use, so no migration is needed.
 
 ## 7. Time Decay — Preferences Fade Over Time
 
-**Code:** `UserManager._apply_time_decay()` in [memory/core/user_manager.py](core/user_manager.py)
+**Code:** `UserManager._apply_time_decay()` in [memory/core/user_manager.py](../memory/core/user_manager.py)
 
 Old preferences gradually lose influence using exponential decay:
 
@@ -231,7 +231,7 @@ Preferences are never fully deleted — a user who hasn't mentioned something in
 
 ## 8. How Preferences Are Read for Retrieval
 
-**Code:** `UserManager.get_preference_summary()` in [memory/core/user_manager.py](core/user_manager.py)
+**Code:** `UserManager.get_preference_summary()` in [memory/core/user_manager.py](../memory/core/user_manager.py)
 
 Before every catalog search, preferences are converted into a structured summary:
 
@@ -286,7 +286,7 @@ The **0.5 threshold for dislikes** is stricter than for likes (0.3) because:
 
 ## 9. How Preferences Become Search Instructions
 
-**Code:** `_enrich_initial_request()` and `_enrich_refinement()` in [memory/core/enrichment.py](core/enrichment.py)
+**Code:** `_enrich_initial_request()` and `_enrich_refinement()` in [memory/core/enrichment.py](../memory/core/enrichment.py)
 
 The preference summary is converted into a retrieval payload sent to the RAG system:
 
@@ -413,13 +413,13 @@ User: "I want a black dress under £40"
 
 | File | Role |
 |------|------|
-| [memory/models/schemas.py](models/schemas.py) | `PreferenceEntry`, `UserDocument`, `DialogueState` data structures |
-| [memory/core/user_manager.py](core/user_manager.py) | Create/load user, update preferences, apply decay, build preference summary |
-| [memory/core/enrichment.py](core/enrichment.py) | Per-label enrichment, builds retrieval payload from preferences |
-| [memory/core/feedback_sentiment_classifier.py](core/feedback_sentiment_classifier.py) | Twitter-RoBERTa classifier — converts feedback text to sentiment score |
-| [memory/core/session_manager.py](core/session_manager.py) | Manage `DialogueState` (session memory) |
-| [memory/core/entity_extractor.py](core/entity_extractor.py) | Extract fashion attributes from user messages |
-| [memory/core/pipeline.py](core/pipeline.py) | Orchestrates all steps per turn |
+| [memory/models/schemas.py](../memory/models/schemas.py) | `PreferenceEntry`, `UserDocument`, `DialogueState` data structures |
+| [memory/core/user_manager.py](../memory/core/user_manager.py) | Create/load user, update preferences, apply decay, build preference summary |
+| [memory/core/enrichment.py](../memory/core/enrichment.py) | Per-label enrichment, builds retrieval payload from preferences |
+| [memory/core/feedback_sentiment_classifier.py](../memory/core/feedback_sentiment_classifier.py) | Twitter-RoBERTa classifier — converts feedback text to sentiment score |
+| [memory/core/session_manager.py](../memory/core/session_manager.py) | Manage `DialogueState` (session memory) |
+| [memory/core/entity_extractor.py](../memory/core/entity_extractor.py) | Extract fashion attributes from user messages |
+| [memory/core/pipeline.py](../memory/core/pipeline.py) | Orchestrates all steps per turn |
 
 ---
 

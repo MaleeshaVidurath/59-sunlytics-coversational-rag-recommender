@@ -9,7 +9,7 @@ import styles from "./Badge.module.css";
  */
 export default function Badge({
   children,
-  variant = "mono",      // mono | intent | flag | contra
+  variant = "mono",      // mono | intent | flag
   color,
   className = "",
 }) {

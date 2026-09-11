@@ -1,7 +1,6 @@
 import { createSlice, createAsyncThunk } from "@reduxjs/toolkit";
 import { getSessionHistory, startNewSession } from "../../services/sessionService";
 import { sendMessage } from "../../services/chatService";
-import { submitFeedback } from "../../services/feedbackService";
 import { CONSENT_TRIGGER } from "../../utils/constants";
 import { toApiError } from "../../services/ApiError";
 import {
@@ -22,8 +21,6 @@ function mapHistoryMessages(data, sessionId) {
     // Restore the product cards and their "why this for you" reasons so a
     // reopened chat looks the same as when it was live.
     items: m.items_recommended || [],
-    // Catalogue values that changed after this message quoted them.
-    corrections: m.corrections || [],
     recommendation_id: m.recommendation_id || null,
     turn_id: m.turn_id || null,
     session_id: sessionId,
@@ -43,11 +40,9 @@ function buildBotMessage(res) {
     confidence: res.confidence,
     items: res.items_recommended || [],
     hallucination_flag: res.hallucination_flag,
-    contradiction_found: res.contradiction_found,
     recommendation_id: res.recommendation_id || null,
     turn_id: res.turn_id || null,
     session_id: res.session_id || null,
-    feedbackGiven: null,
     isConsentQuestion: (res.response_text || "").includes(CONSENT_TRIGGER),
   };
 }
@@ -66,28 +61,6 @@ const errorMessage = (err) => ({
   isError: true,
   timestamp: now(),
 });
-
-/**
- * Re-reads the transcript from the server after a catalogue revision.
- *
- * A revision annotates messages sent EARLIER in this conversation, and only
- * the server knows which assistant turns quoted the old value. Re-reading is
- * cheaper to reason about than trying to locate those messages client-side,
- * and it happens only on the rare turn where a value actually changed.
- */
-export const refreshTranscript = createAsyncThunk(
-  "chat/refreshTranscript",
-  async ({ sessionId }, { dispatch }) => {
-    if (!sessionId) return;
-    try {
-      const data = await getSessionHistory(sessionId);
-      dispatch(messagesSet(mapHistoryMessages(data, sessionId)));
-    } catch (e) {
-      // Non-fatal: the reply itself arrived, only the correction note is missing.
-      dispatch(chatErrorSet(toApiError(e).userMessage));
-    }
-  },
-);
 
 /** Opens a chat from the sidebar and loads its transcript. */
 export const openSession = createAsyncThunk(
@@ -151,13 +124,6 @@ export const sendChatMessage = createAsyncThunk(
       dispatch(messageAppended(botMsg));
       if (botMsg.isConsentQuestion) dispatch(consentAwaited());
 
-      // A catalogue value changed mid-conversation: pull the transcript back
-      // from the server so the correction note appears under the earlier
-      // message that quoted the old value.
-      if ((res.revisions || []).length > 0) {
-        await dispatch(refreshTranscript({ sessionId: newSessionId || activeSession }));
-      }
-
       // Deliberately not awaited — the sidebar catching up must not hold the
       // composer disabled.
       dispatch(refreshSessionsUntilPresent({ sessionId: newSessionId }));
@@ -188,9 +154,6 @@ export const acceptConsent = createAsyncThunk(
       const botMsg = buildBotMessage(res);
       dispatch(messageAppended(botMsg));
       if (botMsg.isConsentQuestion) dispatch(consentAwaited());
-      if ((res.revisions || []).length > 0) {
-        await dispatch(refreshTranscript({ sessionId: res.session_id || activeSession }));
-      }
     } catch (e) {
       dispatch(messageAppended(errorMessage(e)));
     }
@@ -219,24 +182,6 @@ export const declineConsent = createAsyncThunk(
   },
 );
 
-/** Records a thumbs up/down, reflecting it in the UI before the request lands. */
-export const rateMessage = createAsyncThunk(
-  "chat/rate",
-  async ({ msg, rating, userId }, { getState, dispatch }) => {
-    dispatch(feedbackRecorded({ id: msg.id, rating }));
-    // The RL endpoint still takes an explicit user_id; it is a research signal
-    // collector, not a data-access route, so it was left out of phase 3.
-    await submitFeedback({
-      sessionId: msg.session_id || getState().sessions.activeId,
-      userId,
-      recommendationId: msg.recommendation_id,
-      turnId: msg.turn_id,
-      rating,
-      articleIds: (msg.items || []).map(i => i.article_id).filter(Boolean),
-    });
-  },
-);
-
 /** Signing out, or losing the session, clears the transcript. */
 const resetChat = state => {
   state.messages = []; state.sending = false;
@@ -253,10 +198,6 @@ const chatSlice = createSlice({
     consentCleared(state)          { state.awaitingConsent = false; },
     chatErrorSet(state, action)    { state.error = action.payload; },
     chatErrorCleared(state)        { state.error = null; },
-    feedbackRecorded(state, action) {
-      const m = state.messages.find(m => m.id === action.payload.id);
-      if (m) m.feedbackGiven = action.payload.rating;
-    },
   },
   extraReducers: builder => {
     builder
@@ -279,7 +220,7 @@ const chatSlice = createSlice({
 });
 
 export const {
-  messagesSet, messageAppended, consentAwaited, consentCleared, feedbackRecorded,
+  messagesSet, messageAppended, consentAwaited, consentCleared,
   chatErrorSet, chatErrorCleared,
 } = chatSlice.actions;
 

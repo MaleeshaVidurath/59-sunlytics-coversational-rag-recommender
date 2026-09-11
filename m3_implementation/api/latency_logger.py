@@ -48,20 +48,12 @@ def compute_response_status(rag_result: dict) -> str:
     Derives a single status string from rag_result quality flags.
       OK          — clean response, no issues
       HALLUCINATION — hallucination flag raised and not resolved
-      CONTRADICTION — cross-turn contradiction detected
-      HALL+CONTRA — both flags raised
       ERROR       — rag_result is empty / missing (pipeline exception)
     """
     if not rag_result:
         return "ERROR"
-    hall   = rag_result.get("hallucination_flag", False)
-    contra = rag_result.get("contradiction_found", False)
-    if hall and contra:
-        return "HALL+CONTRA"
-    if hall:
+    if rag_result.get("hallucination_flag", False):
         return "HALLUCINATION"
-    if contra:
-        return "CONTRADICTION"
     return "OK"
 
 

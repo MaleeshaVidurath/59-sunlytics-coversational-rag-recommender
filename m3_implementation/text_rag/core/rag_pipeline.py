@@ -10,17 +10,13 @@
 #   5. If hallucination detected → regenerate with stricter prompt
 #      (up to MAX_REGENERATION_ATTEMPTS = 3 times)
 #   6. If still hallucinating after 3 attempts → return with flag
-#   7. ContradictionDetector reconciles the response against the session's
-#      Assertion Ledger and the live catalogue — cross-turn drift is corrected,
-#      catalogue revisions are recorded against the turns they affect
-#   8. store_response() called on the memory pipeline
-#   9. Return final structured result to caller
+#   7. store_response() called on the memory pipeline
+#   8. Return final structured result to caller
 #
-# STEPS 4 AND 7 ASK DIFFERENT QUESTIONS:
-#   step 4  is this turn faithful to ITS OWN evidence?
-#   step 7  is this turn consistent with what we already told this user, and
-#           is the catalogue still saying what it said back then?
-#   Attributes covered by step 4 are deliberately not re-judged in step 7.
+# GROUNDING IS OWNED BY STEP 4:
+#   Every factual turn is generated from an evidence bundle and then checked
+#   against that same bundle. That check is the system's grounding guarantee —
+#   there is no second, cross-turn reconciliation pass.
 #
 # OUTPUT STRUCTURE:
 #   {
@@ -29,10 +25,10 @@
 #       flagged_sentences:    list  — sentences that failed NLI check
 #       hallucination_score:  float — 0.0-1.0 severity
 #       attempt_count:        int   — how many attempts were made
-#       contradiction_found:  bool  — cross-turn drift detected and corrected
-#       revisions:            list  — catalogue values that changed mid-session
 #       action:               str   — which action was triggered
 #       items_recommended:    list  — for catalog_search, items returned
+#       product_ids:          list  — article ids this turn's evidence covered
+#       product_names:        list  — their names, index-aligned with the above
 #       evidence_used:        dict  — evidence bundle for audit/debugging
 #   }
 
@@ -46,7 +42,6 @@ from text_rag.config import MAX_REGENERATION_ATTEMPTS
 from text_rag.core.evidence_assembler    import EvidenceAssembler
 from text_rag.core.response_generator    import ResponseGenerator
 from text_rag.core.hallucination_checker import HallucinationChecker
-from memory.core.contradiction_detector  import ContradictionDetector
 
 # Evaluation capture hook — no-op unless EVAL_CAPTURE=1
 # (see test_result/hallucination_result)
@@ -69,6 +64,40 @@ _ALWAYS_CHECK = {
 }
 
 
+def _evidence_products(evidence: dict) -> tuple[list, list]:
+    """
+    The products this turn's evidence bundle actually carries, as
+    (article_ids, names) with matching indices.
+
+    Callers use this as "what this reply is about" — the chat API returns it and
+    the RL signal collector keys off it. Each action shapes its bundle
+    differently, so the item list has to be picked per action rather than read
+    from one common field.
+    """
+    action = (evidence or {}).get("action", "")
+
+    if action == "catalog_search":
+        source = evidence.get("items", []) or []
+    elif action == "item_compare":
+        source = [evidence.get("item_a") or {}, evidence.get("item_b") or {}]
+    elif action in ("item_attribute_lookup", "item_detail_lookup", "explanation_generate"):
+        source = [evidence.get("article") or {}] + list(evidence.get("articles", []) or [])
+    else:
+        return [], []
+
+    ids, names, seen = [], [], set()
+    for item in source:
+        if not item:
+            continue
+        aid = str(item.get("article_id", "")).strip()
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        ids.append(aid)
+        names.append(str(item.get("name") or item.get("prod_name") or "").strip())
+    return ids, names
+
+
 class TextRAGPipeline:
     """
     Main Text RAG pipeline. Instantiate once at startup.
@@ -84,7 +113,6 @@ class TextRAGPipeline:
         self.assembler    = EvidenceAssembler()
         self.generator    = ResponseGenerator()
         self.checker      = HallucinationChecker()
-        self.contradector = ContradictionDetector()
         print("[TextRAGPipeline] Initialised.")
 
     async def process(
@@ -180,21 +208,9 @@ class TextRAGPipeline:
             if not cached_response:
                 cached_response = self._fallback_response("catalog_search", cached_evidence)
 
-            # A re-presented recommendation is built entirely from session cache
-            # and never touches PostgreSQL, so it is the single most likely place
-            # to quote a price or colour the catalogue has since changed. Running
-            # the reconciler here is what lets that be caught and annotated
-            # instead of being served stale forever.
-            cached_contra = await self._reconcile(
-                response_text=cached_response,
-                evidence=cached_evidence,
-                pipeline_output=pipeline_output,
-                retrieval_input=retrieval_input,
-                collection_prefix=collection_prefix,
-            )
-            cached_response = cached_contra["response_text"]
-
             cached_response += "\n\nWould you like to see new recommendations for this?"
+
+            cached_ids, cached_names = _evidence_products(cached_evidence)
 
             if store_response and memory_pipeline and session_id and user_id:
                 try:
@@ -235,12 +251,8 @@ class TextRAGPipeline:
                 hallucination_score=0.0,
                 items_recommended=mapped_items,
                 evidence=cached_evidence,
-                contradiction_found=cached_contra["contradiction_found"],
-                contradiction_count=cached_contra["contradiction_count"],
-                contradictions_detail=cached_contra["contradictions"],
-                product_ids=cached_contra["product_ids"],
-                product_names=cached_contra["product_names"],
-                revisions=cached_contra.get("revisions", []),
+                product_ids=cached_ids,
+                product_names=cached_names,
             )
 
         # ── Step 2: Assemble evidence ───────────────────────────────────────
@@ -367,28 +379,11 @@ class TextRAGPipeline:
                         f"{MAX_REGENERATION_ATTEMPTS} attempts. Returning with flag."
                     )
 
-        # ── Step 6: Cross-turn consistency reconciliation ───────────────────
-        # The hallucination guard has just verified this turn against its OWN
-        # evidence. This step verifies it against the session's Assertion
-        # Ledger — everything the system has already told this user — and
-        # against the live catalogue, which may have changed since those
-        # earlier turns. retrieval_input is passed so the reconciler can still
-        # identify the products under discussion when the evidence bundle names
-        # none of them (follow-up turns answered from session memory).
-        contra_result = await self._reconcile(
-            response_text=final_response,
-            evidence=evidence,
-            pipeline_output=pipeline_output,
-            retrieval_input=retrieval_input,
-            collection_prefix=collection_prefix,
-        )
-        final_response        = contra_result["response_text"]
-        contradiction_found   = contra_result["contradiction_found"]
-        contradiction_count   = contra_result["contradiction_count"]
-        contradictions_detail = contra_result["contradictions"]
-        product_ids           = contra_result["product_ids"]
-        product_names         = contra_result["product_names"]
-        revisions             = contra_result.get("revisions", [])
+        # ── Step 6: Identify the products this reply is about ────────────────
+        # Read straight off the evidence bundle: the response was generated from
+        # it and then checked against it, so it is the authoritative record of
+        # what this turn could legitimately be discussing.
+        product_ids, product_names = _evidence_products(evidence)
 
         # ── Step 7: Store response in memory ─────────────────────────────────
         items_recommended = []
@@ -430,7 +425,7 @@ class TextRAGPipeline:
 
         print(f"\n[RAG-OUT] ━━━ final result ━━━")
         print(f"[RAG-OUT] response: {repr(final_response[:150])}")
-        print(f"[RAG-OUT] action={action} items={len(items_recommended)} hall={final_flag} contra={contradiction_found}")
+        print(f"[RAG-OUT] action={action} items={len(items_recommended)} hall={final_flag}")
         print(f"[RAG-OUT] product_ids={product_ids}")
         return self._build_result(
             response_text=final_response,
@@ -441,59 +436,9 @@ class TextRAGPipeline:
             hallucination_score=final_score,
             items_recommended=items_recommended,
             evidence=evidence,
-            contradiction_found=contradiction_found,
-            contradiction_count=contradiction_count,
-            contradictions_detail=contradictions_detail,
             product_ids=product_ids,
             product_names=product_names,
-            revisions=revisions,
         )
-
-    async def _reconcile(
-        self,
-        response_text:     str,
-        evidence:          dict,
-        pipeline_output:   dict,
-        retrieval_input:   dict,
-        collection_prefix: str,
-    ) -> dict:
-        """
-        Runs the cross-turn consistency check, never letting a failure there
-        block the response. Returns the detector's own empty result on error so
-        callers always see the same keys.
-        """
-        try:
-            result = await self.contradector.check_and_resolve(
-                response_text=response_text,
-                evidence=evidence,
-                session_id=pipeline_output.get("session_id", ""),
-                user_id=pipeline_output.get("user_id", ""),
-                turn_id=pipeline_output.get("turn_id", ""),
-                collection_prefix=collection_prefix,
-                retrieval_input=retrieval_input,
-            )
-            print(f"[DBG-7] CONTRADICTION: found={result['contradiction_found']} "
-                  f"count={result['contradiction_count']} "
-                  f"cross_turn={result.get('cross_turn_count', 0)} "
-                  f"anchors={result.get('anchor_breakdown', {})} "
-                  f"revisions={result.get('revision_count', 0)} "
-                  f"deferred={result.get('deferred_count', 0)} "
-                  f"claims_stored={result.get('claims_stored', 0)}")
-            return result
-        except Exception as e:
-            print(f"[TextRAGPipeline] Cross-turn reconciliation error: {e}")
-            return {
-                "response_text":       response_text,
-                "contradiction_found": False,
-                "contradiction_count": 0,
-                "contradictions":      [],
-                "claims_stored":       0,
-                "product_ids":         [],
-                "product_names":       [],
-                "revisions":           [],
-                "revision_count":      0,
-                "deferred_count":      0,
-            }
 
     def _build_result(
         self,
@@ -505,12 +450,8 @@ class TextRAGPipeline:
         hallucination_score:  float,
         items_recommended:    list,
         evidence:             dict,
-        contradiction_found:  bool = False,
-        contradiction_count:  int  = 0,
-        contradictions_detail:list = None,
         product_ids:          list = None,
         product_names:        list = None,
-        revisions:            list = None,
     ) -> dict:
         return {
             # ── Response ───────────────────────────────────────────────
@@ -524,16 +465,6 @@ class TextRAGPipeline:
                 for f in flagged_sentences
             ],
             "attempt_count":          attempt_count,
-
-            # ── Cross-turn consistency results ─────────────────────────
-            "contradiction_found":    contradiction_found,
-            "contradiction_count":    contradiction_count,
-            "contradictions":         contradictions_detail or [],
-
-            # Catalogue values that changed mid-session. Not errors — the
-            # earlier statements were true when made — so they are reported
-            # separately and annotated against the turns that quoted them.
-            "revisions":              revisions or [],
 
             # ── Product references ─────────────────────────────────────
             "product_ids":            product_ids or [],

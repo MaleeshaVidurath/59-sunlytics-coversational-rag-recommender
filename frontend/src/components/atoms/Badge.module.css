@@ -29,9 +29,3 @@
   font-weight: 600;
 }
 
-.contra {
-  background: var(--contra);
-  color: var(--contra-text);
-  padding: 2px var(--space-3);
-  font-weight: 600;
-}

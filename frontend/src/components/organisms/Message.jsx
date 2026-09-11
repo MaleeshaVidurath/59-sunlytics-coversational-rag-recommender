@@ -1,13 +1,11 @@
 import Avatar from "../atoms/Avatar";
 import ProductCard from "../molecules/ProductCard";
 import MetaBadge from "../molecules/MetaBadge";
-import CorrectionNotes from "../molecules/CorrectionNotes";
 import ConsentButtons from "../molecules/ConsentButtons";
-import FeedbackButtons from "../molecules/FeedbackButtons";
 import styles from "./Message.module.css";
 
 /** One turn in the transcript: bubble, product cards, guard badges and controls. */
-export default function Message({ msg, onFeedback, model, awaitingConsent, onConsentYes, onConsentNo }) {
+export default function Message({ msg, model, awaitingConsent, onConsentYes, onConsentNo }) {
   const isUser = msg.role === "user";
   const showConsent = !isUser && awaitingConsent && msg.isConsentQuestion;
 
@@ -32,16 +30,12 @@ export default function Message({ msg, onFeedback, model, awaitingConsent, onCon
           </div>
         )}
 
-        {!isUser && <CorrectionNotes corrections={msg.corrections} />}
         {!isUser && msg.label && (
           <MetaBadge label={msg.label} confidence={msg.confidence || 0}
-            hallucination={msg.hallucination_flag}
-            contradiction={msg.contradiction_found} />
+            hallucination={msg.hallucination_flag} />
         )}
 
-        {showConsent
-          ? <ConsentButtons onYes={onConsentYes} onNo={onConsentNo} />
-          : !isUser && <FeedbackButtons msg={msg} onFeedback={onFeedback} />}
+        {showConsent && <ConsentButtons onYes={onConsentYes} onNo={onConsentNo} />}
 
         <div className={`${styles.timestamp} ${isUser ? styles.timestampUser : ""}`.trim()}>
           {msg.timestamp
