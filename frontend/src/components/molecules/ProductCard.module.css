@@ -97,3 +97,64 @@
   .card { gap: var(--space-4); padding: var(--space-4); }
   .meta { display: none; }
 }
+
+/* ── Buy ──────────────────────────────────────────────────────────────────── */
+/* A purchase is the strongest signal a shopper can give, so the control is
+   deliberately quiet until hovered: the card is a recommendation to read, not
+   a checkout. It locks after the first click — a second POST would record the
+   same purchase twice and skew the whole preference profile toward one item. */
+
+.buyRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.buy {
+  font: inherit;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+  background: transparent;
+  border: 1px solid var(--accent-dim);
+  border-radius: var(--radius-sm, 6px);
+  padding: 4px 14px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.buy:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  border-color: var(--accent);
+}
+
+.buy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.buy:disabled { cursor: default; }
+
+.bought {
+  color: var(--text-dim);
+  border-color: var(--border);
+  background: transparent;
+}
+
+.buyNote {
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+}
+
+.buyError {
+  color: var(--flag-text);
+  font-size: var(--text-2xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .buy { transition: none; }
+}

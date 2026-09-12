@@ -28,7 +28,7 @@ from text_rag.db.postgres_client import create_schema
 from text_rag.db.qdrant_client   import get_qdrant
 
 import api.dependencies as deps
-from api.routers import auth, chat, sessions
+from api.routers import auth, chat, purchase, sessions
 
 
 @asynccontextmanager
@@ -85,6 +85,7 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(chat.router)
 app.include_router(sessions.router)
+app.include_router(purchase.router)
 
 
 @app.get("/api/health")

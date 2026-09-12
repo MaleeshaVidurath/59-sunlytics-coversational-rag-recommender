@@ -3,12 +3,35 @@ import ProductImage from "../atoms/ProductImage";
 import Avatar from "../atoms/Avatar";
 import WhyList from "./WhyList";
 import { M2_IMAGE_BASE } from "../../services/http";
+import { buyArticle } from "../../services/purchaseService";
+import { toApiError } from "../../services/ApiError";
 import styles from "./ProductCard.module.css";
 
 /** One recommended article: photo, name, colour/type/price, and its reasons. */
-export default function ProductCard({ item, model }) {
+export default function ProductCard({ item, model, sessionId, recommendationId }) {
   const [preview, setPreview] = useState(false);
+  // idle → buying → bought, or an error message the user can act on.
+  const [buyState, setBuyState] = useState("idle");
+  const [buyError, setBuyError] = useState(null);
   const imgSrc = `${M2_IMAGE_BASE}/api/images/${item.article_id}`;
+
+  async function handleBuy() {
+    if (buyState !== "idle") return;   // a second click would double-count
+    setBuyState("buying");
+    setBuyError(null);
+    try {
+      await buyArticle({
+        articleId: item.article_id,
+        sessionId,
+        recommendationId,
+        model,
+      });
+      setBuyState("bought");
+    } catch (e) {
+      setBuyState("idle");
+      setBuyError(toApiError(e).userMessage);
+    }
+  }
 
   return (
     <div className={styles.card}>
@@ -34,6 +57,25 @@ export default function ProductCard({ item, model }) {
         </div>
         {item.description && <div className={styles.description}>{item.description}</div>}
         <WhyList reasons={item.why || []} model={model} />
+
+        {item.article_id && (
+          <div className={styles.buyRow}>
+            <button
+              type="button"
+              className={`${styles.buy} ${buyState === "bought" ? styles.bought : ""}`.trim()}
+              onClick={handleBuy}
+              disabled={buyState !== "idle"}
+              aria-live="polite">
+              {buyState === "idle"   && "Buy"}
+              {buyState === "buying" && "Saving…"}
+              {buyState === "bought" && "✓ Purchased"}
+            </button>
+            {buyState === "bought" && (
+              <span className={styles.buyNote}>Added to your history</span>
+            )}
+            {buyError && <span className={styles.buyError}>{buyError}</span>}
+          </div>
+        )}
       </div>
 
       <div className={styles.meta}>

@@ -24,8 +24,13 @@ export default function Message({ msg, model, awaitingConsent, onConsentYes, onC
 
         {msg.items && msg.items.length > 0 && (
           <div className={styles.items}>
-            {msg.items.map((item, i) => (
-              <ProductCard key={i} item={item} model={model} />
+            {msg.items.map(item => (
+              <ProductCard
+                key={item.article_id || item.name}
+                item={item}
+                model={model}
+                sessionId={msg.session_id}
+                recommendationId={msg.recommendation_id} />
             ))}
           </div>
         )}

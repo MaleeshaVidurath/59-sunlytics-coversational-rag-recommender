@@ -52,6 +52,7 @@ MAX_REGENERATION_ATTEMPTS   = int(os.getenv("MAX_REGENERATION_ATTEMPTS",     "3"
 BASE_DIR         = os.path.join(os.path.dirname(__file__), '..', '..', 'shared', 'main_data_set')
 ARTICLES_CSV     = os.path.join(BASE_DIR, 'sample_articles.csv')
 TRANSACTIONS_CSV = os.path.join(BASE_DIR, 'sample_transactions.csv')
+CUSTOMERS_CSV    = os.path.join(BASE_DIR, 'sample_customers.csv')
 
 # ── Embedding model (shared with memory module) ────────────────────────────────
 EMBEDDING_MODEL  = "all-MiniLM-L6-v2"

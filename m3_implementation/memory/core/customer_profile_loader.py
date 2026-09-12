@@ -44,6 +44,16 @@ load_dotenv()
 
 PRICE_SCALE = 595.08  # Multiply normalised price by this to get real £
 
+# How many purchased article ids travel inside purchase_history_hints.
+# The stored profile keeps every id; this caps only what goes on the wire.
+#
+# Customers here average 518 distinct articles and reach 1,346, and the hints
+# dict is serialised into every retrieval payload — including the ones POSTed to
+# the M1 and M2 services. An unbounded list would put tens of kilobytes on every
+# request for no benefit: the ids are pooled into one profile vector, and the
+# most recent purchases describe current taste better than three-year-old ones.
+MAX_PROFILE_ARTICLE_IDS = 200
+
 # Paths — relative to project root
 BASE_DIR = os.path.join(
     os.path.dirname(__file__), '..', '..', '..', 'shared', 'main_data_set'
@@ -284,11 +294,40 @@ def _compute_profile(
     except (ValueError, TypeError):
         age = None
 
+    # ── Purchased article ids, most recent first ──────────────────────────────
+    # The aggregates above answer "what does this person like?". They cannot
+    # answer "which items did they actually buy?", because the counting throws
+    # the ids away. The graph ranker represents a user AS their purchase set, so
+    # the set itself has to survive.
+    #
+    # Built from `joined` rather than `transactions`: an id with no row in the
+    # catalogue has no node in the graph, so carrying it would only produce
+    # lookups that fail.
+    # article_id breaks ties on the date. Without it the order within a single
+    # day depends on row order, so this function and the SQL backfill produce
+    # different lists for identical data — which then reads as the user's
+    # history having changed when nothing did.
+    purchased_article_ids = []
+    _seen_aids = set()
+    for t in sorted(
+        joined,
+        key=lambda r: (r.get('t_dat') or '', str(r.get('article_id', ''))),
+        reverse=True,
+    ):
+        aid = str(t.get('article_id', '')).strip()
+        if aid and aid not in _seen_aids:
+            _seen_aids.add(aid)
+            purchased_article_ids.append(aid)
+
     # ── Assemble final profile ────────────────────────────────────────────────
     return {
         # Volume
         "total_purchases":    total,
         "unique_articles":    len(set(t['article_id'] for t in transactions)),
+
+        # Every distinct article this customer bought, newest purchase first.
+        # Stored in full; callers that put it on the wire take a slice.
+        "purchased_article_ids": purchased_article_ids,
 
         # Colour preferences
         "top_colours":        top_colours,
@@ -345,6 +384,26 @@ async def load_all_profiles(force_reload: bool = False):
 
     await connect_to_mongodb()
     db = get_db()
+
+    # This loader rebuilds profiles from the CSV, which knows nothing about
+    # purchases made inside the app. Recomputing over the top of those would
+    # silently roll a user's history back to the imported snapshot and undo
+    # every Buy click. Refuse rather than destroy; recompute_profile_from_db()
+    # is the correct tool once app purchases exist.
+    try:
+        from text_rag.db.postgres_client import get_pool
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            app_purchases = await conn.fetchval(
+                "SELECT COUNT(*) FROM transactions WHERE source = 'app'") or 0
+        if app_purchases and force_reload:
+            print(f"REFUSING --force: {app_purchases} app purchases exist and "
+                  f"rebuilding from CSV would discard them.\n"
+                  f"Use recompute_profile_from_db() per customer, or delete the "
+                  f"app rows first if that is genuinely what you want.")
+            return 0
+    except Exception as e:
+        print(f"[Profiles] app-purchase guard skipped ({e})")
 
     customers, articles, by_customer, top250_ids = _load_csv_files()
 
@@ -424,6 +483,170 @@ async def load_all_profiles(force_reload: bool = False):
     return success
 
 
+async def recompute_profile_from_db(
+    customer_id: Optional[str] = None,
+    user_id:     Optional[str] = None,
+) -> Optional[dict]:
+    """
+    Rebuilds one customer's purchase-history profile from PostgreSQL.
+
+    WHY REBUILD RATHER THAN PATCH
+      A purchase changes total_purchases, every percentage map, the price
+      percentiles, the inferred gender and the recency figures at once. Nudging
+      each of those by hand is where drift creeps in, and the numbers feed the
+      reason strings shown to the user — "Black is your most-bought colour
+      (34%)" has to stay true. Recomputing is one indexed query for one customer
+      and reuses `_compute_profile`, so the SQL path and the CSV path can never
+      disagree.
+
+    Matches on customer_id OR user_id, because an app purchase by a
+    self-registered account has no H&M customer_id to join on.
+
+    Returns the stored profile, or None when the account has no transactions.
+    """
+    from text_rag.db.postgres_client import get_pool
+
+    if not customer_id and not user_id:
+        return None
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT t.article_id, t.t_dat, t.price,
+                   a.colour_group_name, a.product_type_name, a.garment_group_name,
+                   a.graphical_appearance_name, a.index_group_name, a.section_name
+            FROM transactions t
+            JOIN articles a ON a.article_id = t.article_id
+            WHERE ($1::text IS NOT NULL AND t.customer_id = $1)
+               OR ($2::text IS NOT NULL AND t.user_id     = $2)
+        """, customer_id, user_id)
+
+        cust = None
+        if customer_id:
+            cust = await conn.fetchrow(
+                "SELECT age, club_member_status, fashion_news_frequency, active "
+                "FROM customers WHERE customer_id = $1", customer_id)
+
+    if not rows:
+        return None
+
+    # Reshape into the CSV-shaped structures `_compute_profile` expects, so the
+    # whole aggregation below is the same code the original loader runs.
+    transactions, articles = [], {}
+    for r in rows:
+        aid = str(r["article_id"])
+        transactions.append({
+            "article_id": aid,
+            "t_dat":      r["t_dat"].strftime("%Y-%m-%d"),
+            "price":      r["price"],
+        })
+        if aid not in articles:
+            articles[aid] = {
+                "colour_group_name":         r["colour_group_name"] or "",
+                "product_type_name":         r["product_type_name"] or "",
+                "garment_group_name":        r["garment_group_name"] or "",
+                "graphical_appearance_name": r["graphical_appearance_name"] or "",
+                "index_group_name":          r["index_group_name"] or "",
+                "section_name":              r["section_name"] or "",
+            }
+
+    customer_info = {
+        "age":                    (cust["age"] if cust else None),
+        "club_member_status":     (cust["club_member_status"] if cust else None),
+        "fashion_news_frequency": (cust["fashion_news_frequency"] if cust else None),
+        "Active":                 (cust["active"] if cust else None),
+    }
+
+    # Recency is measured against the dataset's end date. An app purchase made
+    # today sits past that, so the reference moves forward to the latest
+    # purchase — otherwise "days since last purchase" would go negative.
+    latest = max(t["t_dat"] for t in transactions)
+    latest_date = datetime.strptime(latest, "%Y-%m-%d").date()
+    reference = max(date(2020, 9, 30), latest_date)
+
+    profile = _compute_profile(
+        customer_id or user_id or "", customer_info,
+        transactions, articles, reference_date=reference,
+    )
+    if not profile:
+        return None
+
+    from memory.db.mongo import get_db
+    db    = get_db()
+    query = {"customer_id": customer_id} if customer_id else {"user_id": user_id}
+    await db.users.update_one(query, {"$set": {"purchase_history": profile}})
+    return profile
+
+
+async def backfill_purchased_article_ids() -> dict:
+    """
+    Fills `purchase_history.purchased_article_ids` on profiles that predate it.
+
+    Reads from the PostgreSQL transactions table rather than the CSV, so the
+    backfill sees exactly what the rest of the system now treats as the source
+    of truth — including any purchases made inside the app.
+
+    Surgical by design: it sets one field with `$set` and leaves every other part
+    of the stored profile untouched, so a profile that has drifted since it was
+    first computed is not silently reverted.
+
+    Returns a summary dict so a caller can assert on it.
+    """
+    from memory.db.mongo import get_db, connect_to_mongodb
+    from text_rag.db.postgres_client import get_pool
+
+    await connect_to_mongodb()
+    db   = get_db()
+    pool = await get_pool()
+
+    # One query for every customer: distinct articles, newest purchase first.
+    # DISTINCT ON collapses repeat purchases of the same article to its most
+    # recent date, which is the date the ordering should use.
+    async with pool.acquire() as conn:
+        # The article_id tiebreak matches _compute_profile's sort exactly, so
+        # this backfill and a later recompute produce the identical list. It
+        # sorts on the text form for the same reason: '99' must come after
+        # '100' in both places, and _compute_profile compares strings.
+        rows = await conn.fetch("""
+            SELECT customer_id,
+                   ARRAY_AGG(article_id ORDER BY last_bought DESC,
+                                              article_id::text DESC) AS article_ids
+            FROM (
+                SELECT DISTINCT ON (customer_id, article_id)
+                       customer_id, article_id, t_dat AS last_bought
+                FROM transactions
+                WHERE customer_id IS NOT NULL
+                ORDER BY customer_id, article_id, t_dat DESC
+            ) s
+            GROUP BY customer_id
+        """)
+
+    by_customer = {r["customer_id"].strip(): [str(a) for a in r["article_ids"]]
+                   for r in rows}
+    print(f"[Backfill] purchase sets built for {len(by_customer)} customers")
+
+    updated = missing = 0
+    async for doc in db.users.find(
+        {"purchase_history": {"$exists": True}},
+        {"customer_id": 1, "purchase_history.purchased_article_ids": 1},
+    ):
+        cid = (doc.get("customer_id") or "").strip()
+        ids = by_customer.get(cid)
+        if not ids:
+            missing += 1
+            continue
+        await db.users.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"purchase_history.purchased_article_ids": ids}},
+        )
+        updated += 1
+
+    print(f"[Backfill] {updated} profiles updated, {missing} with no transactions")
+    return {"customers_with_purchases": len(by_customer),
+            "profiles_updated": updated,
+            "profiles_without_transactions": missing}
+
+
 def get_purchase_history_hints(profile: dict) -> dict:
     """
     Returns the compact purchase_history_hints dict used in retrieval_input.
@@ -451,6 +674,7 @@ def get_purchase_history_hints(profile: dict) -> dict:
             "age":                None,
             "age_bucket":         None,
             "total_purchases":    0,
+            "purchased_article_ids": [],
         }
 
     def _pcts(entries, key):
@@ -493,6 +717,12 @@ def get_purchase_history_hints(profile: dict) -> dict:
         "age":             _age,
         "age_bucket":      age_bucket_for(_age),
         "total_purchases": profile.get("total_purchases", 0),
+
+        # Purchase set for the graph ranker, newest first and capped for
+        # transport. The full list stays in the stored profile.
+        "purchased_article_ids": (
+            profile.get("purchased_article_ids") or []
+        )[:MAX_PROFILE_ARTICLE_IDS],
     }
 
 
@@ -528,7 +758,19 @@ async def main():
         "--show", type=str, default=None,
         help="Show profile for a specific customer_id prefix (first 8 chars)"
     )
+    parser.add_argument(
+        "--backfill-ids", action="store_true",
+        help="Only fill purchased_article_ids from PostgreSQL, leave the rest of "
+             "each profile untouched"
+    )
     args = parser.parse_args()
+
+    if args.backfill_ids:
+        from text_rag.db.postgres_client import close_pool
+        summary = await backfill_purchased_article_ids()
+        await close_pool()
+        print(f"\n{summary}")
+        return
 
     if args.show:
         # Show one profile

@@ -19,11 +19,12 @@ import asyncpg
 import csv
 import os
 import sys
+from datetime import datetime
 from typing import Optional
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 from text_rag.config import (
-    POSTGRES_URL, ARTICLES_CSV, TRANSACTIONS_CSV, PRICE_SCALE
+    POSTGRES_URL, ARTICLES_CSV, TRANSACTIONS_CSV, CUSTOMERS_CSV, PRICE_SCALE
 )
 
 _pool: Optional[asyncpg.Pool] = None
@@ -84,12 +85,75 @@ CREATE INDEX IF NOT EXISTS idx_section   ON articles(section_name);
 CREATE INDEX IF NOT EXISTS idx_pgroup    ON articles(product_group_name);
 """
 
+# ── customers ─────────────────────────────────────────────────────────────────
+# Mirrors sample_customers.csv. Only `age` is read today (age-bucket statistics),
+# but the rest is cheap to keep and avoids a second pass over the CSV later.
+
+CREATE_CUSTOMERS_SQL = """
+CREATE TABLE IF NOT EXISTS customers (
+    customer_id            CHAR(64) PRIMARY KEY,
+    fn                     REAL,
+    active                 REAL,
+    club_member_status     VARCHAR(20),
+    fashion_news_frequency VARCHAR(20),
+    age                    SMALLINT,
+    postal_code            CHAR(64)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cust_age ON customers(age);
+"""
+
+# ── transactions ──────────────────────────────────────────────────────────────
+# Historical rows come from sample_transactions.csv with source='history'.
+# Purchases made inside the app are inserted with source='app'. Keeping both in
+# ONE table is the point: profile aggregates, co-purchase edges and any future
+# training read a single source of truth instead of merging a CSV with a table.
+#
+# WHY TWO PRICE COLUMNS
+#   `price` is the normalised value exactly as the CSV holds it — nothing is lost.
+#   `price_gbp` is generated from it, so the £ figure can never drift out of step
+#   with the raw value, and no caller has to remember PRICE_SCALE.
+#
+# WHY BOTH customer_id AND user_id
+#   Historical rows have an H&M customer_id and no app user. A self-registered
+#   account has no H&M persona, so its purchases carry user_id and no customer_id.
+#
+# WHY NO FOREIGN KEY ON article_id
+#   The transaction sample may reference articles outside the 41,794-row catalogue.
+#   A FK violation halfway through a 185k-row load is a miserable way to discover
+#   that; load first, then measure coverage with verify_data_load().
+
+CREATE_TRANSACTIONS_SQL = f"""
+CREATE TABLE IF NOT EXISTS transactions (
+    txn_id           BIGSERIAL PRIMARY KEY,
+    t_dat            DATE        NOT NULL,
+    customer_id      CHAR(64),
+    user_id          TEXT,
+    article_id       BIGINT      NOT NULL,
+    price            DOUBLE PRECISION,
+    price_gbp        NUMERIC(10,2)
+                     GENERATED ALWAYS AS
+                     (ROUND((price * {PRICE_SCALE})::numeric, 2)) STORED,
+    sales_channel_id SMALLINT,
+    source           TEXT        NOT NULL DEFAULT 'history',
+    session_id       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_txn_customer ON transactions(customer_id, t_dat DESC);
+CREATE INDEX IF NOT EXISTS idx_txn_user     ON transactions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_txn_article  ON transactions(article_id);
+CREATE INDEX IF NOT EXISTS idx_txn_source   ON transactions(source);
+"""
+
 
 async def create_schema():
-    """Creates the articles table and indexes if they do not exist."""
+    """Creates the articles, customers and transactions tables and their indexes."""
     pool = await get_pool()
     async with pool.acquire() as conn:
         await conn.execute(CREATE_TABLE_SQL)
+        await conn.execute(CREATE_CUSTOMERS_SQL)
+        await conn.execute(CREATE_TRANSACTIONS_SQL)
     print("[PostgreSQL] Schema created/verified.")
 
 
@@ -182,6 +246,206 @@ async def load_articles(force_reload: bool = False):
         final_count = await conn.fetchval("SELECT COUNT(*) FROM articles")
     print(f"[PostgreSQL] Loaded {final_count} articles.")
     return final_count
+
+
+# ── Customer loader ────────────────────────────────────────────────────────────
+
+def _safe_float(val, default=None):
+    try:
+        return float(val) if val and val.strip() else default
+    except (ValueError, TypeError):
+        return default
+
+
+async def load_customers(force_reload: bool = False):
+    """
+    Loads sample_customers.csv into the customers table.
+    Skips when rows already exist unless force_reload=True.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        count = await conn.fetchval("SELECT COUNT(*) FROM customers")
+        if count > 0 and not force_reload:
+            print(f"[PostgreSQL] Customers already loaded: {count} rows. Skipping.")
+            return count
+        if force_reload:
+            await conn.execute("TRUNCATE TABLE customers CASCADE")
+            print("[PostgreSQL] Cleared existing customers.")
+
+    print("[PostgreSQL] Loading customers from CSV...")
+    rows = []
+    with open(CUSTOMERS_CSV, encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            cid = (row.get('customer_id') or '').strip()
+            if not cid:
+                continue
+            rows.append((
+                cid,
+                _safe_float(row.get('FN')),
+                _safe_float(row.get('Active')),
+                (row.get('club_member_status') or '')[:20] or None,
+                (row.get('fashion_news_frequency') or '')[:20] or None,
+                _safe_int(row.get('age')),
+                (row.get('postal_code') or '')[:64] or None,
+            ))
+
+    INSERT_SQL = """
+        INSERT INTO customers VALUES ($1,$2,$3,$4,$5,$6,$7)
+        ON CONFLICT (customer_id) DO NOTHING
+    """
+    async with pool.acquire() as conn:
+        await conn.executemany(INSERT_SQL, rows)
+        final_count = await conn.fetchval("SELECT COUNT(*) FROM customers")
+    print(f"[PostgreSQL] Loaded {final_count} customers.")
+    return final_count
+
+
+# ── Transaction loader ─────────────────────────────────────────────────────────
+
+async def load_transactions(force_reload: bool = False):
+    """
+    Loads sample_transactions.csv into the transactions table as source='history'.
+
+    Only historical rows are touched: a force_reload deletes source='history' and
+    leaves app purchases untouched, so re-importing the dataset can never destroy
+    a purchase a user made in the app.
+
+    Uses COPY rather than executemany — 185k rows through a parameterised insert
+    is slow enough to be annoying, and this runs on a cold start.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        count = await conn.fetchval(
+            "SELECT COUNT(*) FROM transactions WHERE source = 'history'"
+        )
+        if count > 0 and not force_reload:
+            print(f"[PostgreSQL] Transactions already loaded: {count} rows. Skipping.")
+            return count
+        if force_reload:
+            deleted = await conn.execute(
+                "DELETE FROM transactions WHERE source = 'history'"
+            )
+            print(f"[PostgreSQL] Cleared existing history rows ({deleted}).")
+
+    print("[PostgreSQL] Loading transactions from CSV...")
+    rows, skipped = [], 0
+    with open(TRANSACTIONS_CSV, encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            try:
+                t_dat = datetime.strptime(row['t_dat'].strip(), '%Y-%m-%d').date()
+                aid   = int(row['article_id'])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                skipped += 1
+                continue
+            rows.append((
+                t_dat,
+                (row.get('customer_id') or '').strip() or None,
+                None,                                    # user_id — app purchases only
+                aid,
+                _safe_float(row.get('price')),
+                _safe_int(row.get('sales_channel_id')),
+                'history',
+                None,                                    # session_id — app purchases only
+            ))
+
+    if skipped:
+        print(f"[PostgreSQL] Skipped {skipped} unparseable transaction rows.")
+
+    # Column list is explicit: txn_id is a serial and price_gbp is generated,
+    # so neither may be supplied.
+    async with pool.acquire() as conn:
+        await conn.copy_records_to_table(
+            'transactions',
+            records=rows,
+            columns=['t_dat', 'customer_id', 'user_id', 'article_id',
+                     'price', 'sales_channel_id', 'source', 'session_id'],
+        )
+        final_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM transactions WHERE source = 'history'"
+        )
+    print(f"[PostgreSQL] Loaded {final_count} transactions.")
+    return final_count
+
+
+# ── Load verification ──────────────────────────────────────────────────────────
+
+async def verify_data_load() -> dict:
+    """
+    Checks the loaded tables against what the CSVs actually contain, and reports
+    how much of the transaction history points at articles the catalogue holds.
+
+    There is no foreign key on transactions.article_id by design, so this is the
+    only place that coverage gap becomes visible. Returns the figures so a caller
+    can assert on them.
+    """
+    def _csv_rows(path: str) -> int:
+        with open(path, encoding='utf-8') as f:
+            return sum(1 for _ in csv.DictReader(f))
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        db_articles = await conn.fetchval("SELECT COUNT(*) FROM articles")
+        db_custs    = await conn.fetchval("SELECT COUNT(*) FROM customers")
+        db_txns     = await conn.fetchval(
+            "SELECT COUNT(*) FROM transactions WHERE source = 'history'")
+        app_txns    = await conn.fetchval(
+            "SELECT COUNT(*) FROM transactions WHERE source = 'app'")
+
+        orphan_txns = await conn.fetchval("""
+            SELECT COUNT(*) FROM transactions t
+            LEFT JOIN articles a ON a.article_id = t.article_id
+            WHERE a.article_id IS NULL
+        """)
+        orphan_arts = await conn.fetchval("""
+            SELECT COUNT(DISTINCT t.article_id) FROM transactions t
+            LEFT JOIN articles a ON a.article_id = t.article_id
+            WHERE a.article_id IS NULL
+        """)
+        unknown_cust = await conn.fetchval("""
+            SELECT COUNT(DISTINCT t.customer_id) FROM transactions t
+            LEFT JOIN customers c ON c.customer_id = t.customer_id
+            WHERE t.customer_id IS NOT NULL AND c.customer_id IS NULL
+        """)
+        distinct_cust = await conn.fetchval(
+            "SELECT COUNT(DISTINCT customer_id) FROM transactions")
+        price_nulls = await conn.fetchval(
+            "SELECT COUNT(*) FROM transactions WHERE price IS NULL")
+        date_lo, date_hi = await conn.fetchrow(
+            "SELECT MIN(t_dat), MAX(t_dat) FROM transactions")
+
+    csv_articles = _csv_rows(ARTICLES_CSV)
+    csv_custs    = _csv_rows(CUSTOMERS_CSV)
+    csv_txns     = _csv_rows(TRANSACTIONS_CSV)
+
+    def mark(ok: bool) -> str:
+        return "OK  " if ok else "WARN"
+
+    print("\n[PostgreSQL] -- load verification ------------------------------")
+    print(f"  {mark(db_articles == csv_articles)} articles      {db_articles:>7} loaded / {csv_articles:>7} in CSV")
+    print(f"  {mark(db_custs   == csv_custs)}     customers     {db_custs:>7} loaded / {csv_custs:>7} in CSV")
+    print(f"  {mark(db_txns    == csv_txns)}     transactions  {db_txns:>7} loaded / {csv_txns:>7} in CSV")
+    print(f"       app purchases {app_txns:>7}")
+    print(f"  {mark(orphan_txns == 0)}     article coverage   {orphan_txns} rows reference "
+          f"{orphan_arts} article_ids not in the catalogue")
+    print(f"  {mark(unknown_cust == 0)}     customer coverage  {unknown_cust} transaction "
+          f"customer_ids not in customers")
+    print(f"  {mark(price_nulls == 0)}     prices             {price_nulls} rows with NULL price")
+    print(f"       distinct customers in transactions: {distinct_cust}")
+    print(f"       date range: {date_lo} to {date_hi}")
+    print("[PostgreSQL] ----------------------------------------------------\n")
+
+    return {
+        "articles":       {"db": db_articles, "csv": csv_articles},
+        "customers":      {"db": db_custs,    "csv": csv_custs},
+        "transactions":   {"db": db_txns,     "csv": csv_txns},
+        "app_purchases":  app_txns,
+        "orphan_txn_rows": orphan_txns,
+        "orphan_articles": orphan_arts,
+        "unknown_customers": unknown_cust,
+        "null_prices":    price_nulls,
+        "distinct_customers": distinct_cust,
+        "date_range":     [str(date_lo), str(date_hi)],
+    }
 
 
 # ── Query functions ────────────────────────────────────────────────────────────
@@ -322,12 +586,19 @@ async def get_articles_for_comparison(
 
 async def main():
     import argparse
-    parser = argparse.ArgumentParser(description="PostgreSQL article loader")
-    parser.add_argument("--force", action="store_true", help="Reload all articles")
+    parser = argparse.ArgumentParser(description="PostgreSQL catalogue and history loader")
+    parser.add_argument("--force",  action="store_true",
+                        help="Reload articles, customers and transaction history")
+    parser.add_argument("--verify", action="store_true",
+                        help="Only run load verification, load nothing")
     args = parser.parse_args()
 
     await create_schema()
-    await load_articles(force_reload=args.force)
+    if not args.verify:
+        await load_articles(force_reload=args.force)
+        await load_customers(force_reload=args.force)
+        await load_transactions(force_reload=args.force)
+    await verify_data_load()
     await close_pool()
 
 

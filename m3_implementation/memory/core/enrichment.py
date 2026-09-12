@@ -42,6 +42,9 @@ from memory.db.redis_client import get_redis
 from memory.core.session_manager import SessionManager
 from memory.core.turn_manager import TurnManager
 from memory.core.user_manager import UserManager
+from memory.core.customer_profile_loader import (
+    MAX_PROFILE_ARTICLE_IDS as _MAX_PROFILE_ARTICLE_IDS,
+)
 from memory.models.schemas import DialogueState, ItemInContext, now_utc
 
 
@@ -1705,6 +1708,7 @@ class EnrichmentLayer:
             "age":                   None,
             "age_bucket":            None,
             "total_purchases":       0,
+            "purchased_article_ids": [],
         }
         try:
             print(f"[ENRICH-HINTS] loading purchase_history for user_id={user_id[:20]}")
@@ -1752,6 +1756,12 @@ class EnrichmentLayer:
                 "age":             _age,
                 "age_bucket":      _bucket or None,
                 "total_purchases": ph.get("total_purchases", 0),
+
+                # Purchase set for the graph ranker, newest first. Capped for
+                # transport — the stored profile keeps every id.
+                "purchased_article_ids": (
+                    ph.get("purchased_article_ids") or []
+                )[:_MAX_PROFILE_ARTICLE_IDS],
             }
             print(f"[ENRICH-HINTS] hints built: top_colours={hints['top_colours'][:3]} gender={hints['inferred_gender']} budget={hints['budget_tier']} dominant_colour={hints['dominant_colour']}")
             return hints

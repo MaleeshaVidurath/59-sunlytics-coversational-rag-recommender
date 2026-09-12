@@ -70,6 +70,22 @@ W_BUYING_STATS = {
 # weight so a personalised item can never outrank a clearly irrelevant one.
 W_SEMANTIC = 0.35
 
+# The graph model's own opinion, as a 15th component.
+#
+# NOT BLENDED WITH EITHER FAMILY
+#   It is neither user fit nor social proof: it is a learned signal that mixes
+#   both, plus product text, through two rounds of attention over the fashion
+#   graph. Blending it into one family would double-count that family.
+#
+# WEIGHT CHOSEN AGAINST ITS MEASURED STRENGTH
+#   Validation AUC 0.705 against a popularity baseline of 0.687 — a real but
+#   modest edge on 250 customers. 0.30 puts it just below colour affinity
+#   (0.30 x blend) and above price fit, which is about right for a signal that
+#   ranks better than popularity but is not transformative. It contributes
+#   nothing at all when the graph artifacts are absent or the user has no
+#   purchase history.
+W_GRAPH = 0.30
+
 # Dislikes are a hard demotion, applied after blending. This is a TOTAL cap per
 # item, not a per-hit amount: a profile whose dislike list has drifted to cover
 # many attributes must not be able to drive scores far negative. One disliked
@@ -105,12 +121,30 @@ AGE_LIFT_THRESHOLD = 1.15
 POPULARITY_PCT_FLOOR = 60.0
 
 
+# ── Reason families ───────────────────────────────────────────────────────────
+# Components are grouped by the KIND OF EVIDENCE they offer, because the card
+# should answer several different questions rather than the same one repeatedly.
+# Five of the fifteen components produce the same sentence shape ("X is your
+# most-bought Y"), so a plain top-3-by-contribution regularly filled the card
+# with three restatements of one fact.
+FAMILY_GRAPH  = "graph"    # how this item connects to what you bought
+FAMILY_TASTE  = "taste"    # why it suits you
+FAMILY_SOCIAL = "social"   # why it is a good buy
+FAMILY_STATED = "stated"   # what you asked for in this conversation
+
+# A percentage needs a sample behind it before it is worth quoting.
+MIN_HISTORY_FOR_PCT_REASON = 10
+# Below this, even "your most-bought colour" is meaningless.
+MIN_HISTORY_FOR_ANY_REASON = 3
+
+
 @dataclass
 class Component:
     """One scoring signal that fired for one candidate."""
     name:   str
     delta:  float           # contribution to the final score
     reason: Optional[str]   # user-facing sentence, or None if not worth showing
+    family: str = FAMILY_SOCIAL   # which question this reason answers
 
 
 @dataclass
@@ -131,7 +165,25 @@ class ScoredItem:
 
     def reasons(self, limit: int = 3) -> list[str]:
         """
-        Top reason strings, strongest contribution first.
+        Up to `limit` reasons — the strongest from each FAMILY first, then the
+        next strongest overall.
+
+        WHY NOT SIMPLY THE TOP THREE CONTRIBUTORS
+          Colour, type, garment, pattern and section affinity all come from one
+          scorer and all produce the same sentence shape. When three of them
+          fire together — which is the normal case for a shopper with a
+          consistent taste — the card reads:
+
+              Black is your most-bought colour (34%)
+              Dress is your most-bought product type (22%)
+              From Dresses Ladies, one of your top categories (20%)
+
+          Three lines saying one thing. Taking the best of each family instead
+          spends the same three lines on three different kinds of evidence, and
+          guarantees a verified graph path a place whenever one exists.
+
+        The card's job is to explain convincingly, not to print a score
+        breakdown; the exact per-component ordering stays in `breakdown()`.
 
         An item can win on silent signals alone (semantic relevance, gender fit,
         a price just outside the user's band). Showing that item with an empty
@@ -142,7 +194,20 @@ class ScoredItem:
         fired = [c for c in self.components if c.reason and c.delta > 0]
         fired.sort(key=lambda c: c.delta, reverse=True)
         if fired:
-            return [c.reason for c in fired[:limit]]
+            picked, seen_families = [], set()
+            for c in fired:                       # best of each family
+                if c.family not in seen_families:
+                    seen_families.add(c.family)
+                    picked.append(c)
+                    if len(picked) == limit:
+                        break
+            if len(picked) < limit:               # fill by contribution
+                for c in fired:
+                    if c not in picked:
+                        picked.append(c)
+                        if len(picked) == limit:
+                            break
+            return [c.reason for c in picked]
 
         ptype = (self.article.get("product_type_name") or "item").lower()
         return [f"One of the closest matches to what you asked for in {ptype}s"]
@@ -300,17 +365,29 @@ def _ordinal(rank: int) -> str:
 
 def _c_attribute_affinity(
     name: str, article_value: str, pct_map: dict, ordered: list,
-    weight: float, label: str, unit: str,
+    weight: float, label: str, unit: str, total_purchases: int = 0,
 ) -> Component:
     """
     Shared scorer for colour / type / garment / pattern / section affinity.
     Score scales with how large a share of the user's history that value holds.
+
+    THE PERCENTAGE IS ONLY SPOKEN WHEN IT MEANS SOMETHING
+      A share is a share whatever the sample size, so a shopper who has bought
+      three black items gets "Black is your most-bought colour (100% of your
+      purchases)". That is arithmetically true and reads as a broken card — it
+      claims a settled preference from three clicks.
+
+      Below MIN_HISTORY_FOR_PCT_REASON the component still scores, because a
+      small signal is still a signal, but it says so without the number, or
+      says nothing at all when even the ranking is meaningless. This follows
+      what the buying-stats components already do: popularity needs three
+      distinct buyers before it will claim anything out loud.
     """
     if not article_value or not pct_map:
-        return Component(name, 0.0, None)
+        return Component(name, 0.0, None, family=FAMILY_TASTE)
     pct = pct_map.get(article_value)
     if pct is None:
-        return Component(name, 0.0, None)
+        return Component(name, 0.0, None, family=FAMILY_TASTE)
 
     # Rank within the user's own top list drives a decaying bonus, and the raw
     # share drives magnitude — a colour at 34% of purchases matters more than
@@ -320,13 +397,22 @@ def _c_attribute_affinity(
     delta = weight * (0.45 + 0.55 * share) * (1.0 - 0.10 * (rank - 1))
     delta = max(delta, 0.0)
 
-    if rank == 1:
-        reason = f"{article_value} is your {_ordinal(1)} {label} ({pct:.0f}% of your purchases)"
-    else:
-        reason = f"{article_value} is your {_ordinal(rank)} {label} ({pct:.0f}% of your purchases)"
+    if total_purchases < MIN_HISTORY_FOR_ANY_REASON:
+        # One or two purchases cannot establish a favourite anything.
+        return Component(name, round(delta, 4), None, family=FAMILY_TASTE)
+
+    if total_purchases < MIN_HISTORY_FOR_PCT_REASON:
+        reason = (f"From {article_value}, which you have bought before"
+                  if unit == "section"
+                  else f"{article_value} is a {label} you have bought before")
+        return Component(name, round(delta, 4), reason, family=FAMILY_TASTE)
+
     if unit == "section":
         reason = f"From {article_value}, one of your top {label}s ({pct:.0f}% of purchases)"
-    return Component(name, round(delta, 4), reason)
+    else:
+        reason = (f"{article_value} is your {_ordinal(rank)} {label} "
+                  f"({pct:.0f}% of your purchases)")
+    return Component(name, round(delta, 4), reason, family=FAMILY_TASTE)
 
 
 def _c_price_fit(article: dict, hints: dict) -> Component:
@@ -334,21 +420,20 @@ def _c_price_fit(article: dict, hints: dict) -> Component:
     price = _norm_price(article)
     rng   = (hints or {}).get("preferred_price_range")
     if price is None or not rng or len(rng) != 2:
-        return Component("price_fit", 0.0, None)
+        return Component("price_fit", 0.0, None, family=FAMILY_TASTE)
     lo, hi = float(rng[0]), float(rng[1])
     if hi <= 0:
-        return Component("price_fit", 0.0, None)
+        return Component("price_fit", 0.0, None, family=FAMILY_TASTE)
 
     if lo <= price <= hi:
         return Component(
             "price_fit", W_USER_FIT["price_fit"],
-            f"£{price:.2f} is inside your usual £{lo:.2f}-£{hi:.2f} spend range",
-        )
+            f"£{price:.2f} is inside your usual £{lo:.2f}-£{hi:.2f} spend range", family=FAMILY_TASTE)
     # Outside the band: decay with relative distance, no reason shown.
     span = max(hi - lo, 1.0)
     dist = (lo - price) if price < lo else (price - hi)
     delta = W_USER_FIT["price_fit"] * max(0.0, 1.0 - dist / (span * 2)) * 0.5
-    return Component("price_fit", round(delta, 4), None)
+    return Component("price_fit", round(delta, 4), None, family=FAMILY_TASTE)
 
 
 def _c_gender_fit(article: dict, hints: dict) -> Component:
@@ -356,11 +441,11 @@ def _c_gender_fit(article: dict, hints: dict) -> Component:
     gender = (hints or {}).get("inferred_gender")
     groups = {"female": ["Ladieswear", "Divided"], "male": ["Menswear"]}.get(gender or "", [])
     if not groups:
-        return Component("gender_fit", 0.0, None)
+        return Component("gender_fit", 0.0, None, family=FAMILY_TASTE)
     if article.get("index_group_name") in groups:
         # Deliberately silent: "it's womenswear" is not a persuasive reason.
-        return Component("gender_fit", W_USER_FIT["gender_fit"], None)
-    return Component("gender_fit", 0.0, None)
+        return Component("gender_fit", W_USER_FIT["gender_fit"], None, family=FAMILY_TASTE)
+    return Component("gender_fit", 0.0, None, family=FAMILY_TASTE)
 
 
 def _c_session_preference(article: dict, boosts: list) -> Component:
@@ -370,7 +455,7 @@ def _c_session_preference(article: dict, boosts: list) -> Component:
     article column, so they are scored via soft_constraints upstream instead.
     """
     if not boosts:
-        return Component("session_preference", 0.0, None)
+        return Component("session_preference", 0.0, None, family=FAMILY_STATED)
     hits = []
     total = 0.0
     for b in boosts:
@@ -379,12 +464,11 @@ def _c_session_preference(article: dict, boosts: list) -> Component:
             total += wt
             hits.append(val)
     if not hits:
-        return Component("session_preference", 0.0, None)
+        return Component("session_preference", 0.0, None, family=FAMILY_STATED)
     delta = W_USER_FIT["session_preference"] * min(total, 1.5)
     return Component(
         "session_preference", round(delta, 4),
-        f"Matches what you told me you like: {', '.join(hits[:2])}",
-    )
+        f"Matches what you told me you like: {', '.join(hits[:2])}", family=FAMILY_STATED)
 
 
 def _c_popularity(stats: dict) -> Component:
@@ -396,7 +480,7 @@ def _c_popularity(stats: dict) -> Component:
     counts are mostly noise.
     """
     if not stats:
-        return Component("popularity", 0.0, None)
+        return Component("popularity", 0.0, None, family=FAMILY_SOCIAL)
     pct  = float(stats.get("popularity_pct") or 50.0)
     buys = int(stats.get("buy_count") or 0)
     uniq = int(stats.get("unique_buyers") or 0)
@@ -409,8 +493,8 @@ def _c_popularity(stats: dict) -> Component:
         ptype = stats.get("product_type_name") or "this category"
         reason = (f"Popular choice: bought {buys} times by {uniq} different customers, "
                   f"top {max(1, round(100 - pct))}% of {ptype}")
-        return Component("popularity", round(delta, 4), reason)
-    return Component("popularity", round(delta, 4), None)
+        return Component("popularity", round(delta, 4), reason, family=FAMILY_SOCIAL)
+    return Component("popularity", round(delta, 4), None, family=FAMILY_SOCIAL)
 
 
 def _c_age_group_match(stats: dict, hints: dict, cache: ArticleStatsCache) -> Component:
@@ -420,22 +504,22 @@ def _c_age_group_match(stats: dict, hints: dict, cache: ArticleStatsCache) -> Co
     """
     bucket = (hints or {}).get("age_bucket")
     if not bucket or bucket not in AGE_BUCKETS or not stats:
-        return Component("age_group_match", 0.0, None)
+        return Component("age_group_match", 0.0, None, family=FAMILY_SOCIAL)
 
     dist, support = cache.age_distribution(stats)
     if not dist or support in ("none", "global"):
         # 'global' carries no discriminating information — every article would
         # score identically, so treat it as no signal.
-        return Component("age_group_match", 0.0, None)
+        return Component("age_group_match", 0.0, None, family=FAMILY_SOCIAL)
 
     total = sum(dist.values())
     if total <= 0:
-        return Component("age_group_match", 0.0, None)
+        return Component("age_group_match", 0.0, None, family=FAMILY_SOCIAL)
 
     share = dist.get(bucket, 0) / total
     base  = cache.global_age_share(bucket)
     if base <= 0:
-        return Component("age_group_match", 0.0, None)
+        return Component("age_group_match", 0.0, None, family=FAMILY_SOCIAL)
 
     lift  = share / base
     delta = W_BUYING_STATS["age_group_match"] * max(0.0, min(math.log(max(lift, 0.01)) / math.log(2.5), 1.0))
@@ -449,15 +533,14 @@ def _c_age_group_match(stats: dict, hints: dict, cache: ArticleStatsCache) -> Co
         return Component(
             "age_group_match", round(delta, 4),
             f"{share*100:.0f}% of {scope} are aged {bucket}, like you "
-            f"({lift:.1f}x the average)",
-        )
-    return Component("age_group_match", round(delta, 4), None)
+            f"({lift:.1f}x the average)", family=FAMILY_SOCIAL)
+    return Component("age_group_match", round(delta, 4), None, family=FAMILY_SOCIAL)
 
 
 def _c_repeat_rate(stats: dict) -> Component:
     """Share of buyers who came back for the same article — a quality proxy."""
     if not stats:
-        return Component("repeat_rate", 0.0, None)
+        return Component("repeat_rate", 0.0, None, family=FAMILY_SOCIAL)
     rate = float(stats.get("repeat_rate") or 0.0)
     uniq = int(stats.get("unique_buyers") or 0)
     delta = W_BUYING_STATS["repeat_rate"] * min(rate * 2.0, 1.0)
@@ -465,15 +548,14 @@ def _c_repeat_rate(stats: dict) -> Component:
     if rate >= 0.25 and uniq >= 4:
         return Component(
             "repeat_rate", round(delta, 4),
-            f"{rate*100:.0f}% of its buyers bought it more than once",
-        )
-    return Component("repeat_rate", round(delta, 4), None)
+            f"{rate*100:.0f}% of its buyers bought it more than once", family=FAMILY_SOCIAL)
+    return Component("repeat_rate", round(delta, 4), None, family=FAMILY_SOCIAL)
 
 
 def _c_recency_trend(stats: dict) -> Component:
     """Share of recent sales in the trend window vs the window before it."""
     if not stats:
-        return Component("recency_trend", 0.0, None)
+        return Component("recency_trend", 0.0, None, family=FAMILY_SOCIAL)
     share = float(stats.get("trend_share") or 0.0)
     rec   = int(stats.get("recent_count") or 0)
     delta = W_BUYING_STATS["recency_trend"] * max(0.0, (share - 0.5) * 2.0)
@@ -481,9 +563,8 @@ def _c_recency_trend(stats: dict) -> Component:
     if share >= 0.65 and rec >= 3:
         return Component(
             "recency_trend", round(delta, 4),
-            f"Trending: {share*100:.0f}% of its sales happened in the last 3 months",
-        )
-    return Component("recency_trend", round(delta, 4), None)
+            f"Trending: {share*100:.0f}% of its sales happened in the last 3 months", family=FAMILY_SOCIAL)
+    return Component("recency_trend", round(delta, 4), None, family=FAMILY_SOCIAL)
 
 
 def _concept(value) -> str:
@@ -525,7 +606,7 @@ def _c_dislike_penalty(
     a score deeply negative.
     """
     if not penalties:
-        return Component("dislike_penalty", 0.0, None)
+        return Component("dislike_penalty", 0.0, None, family=FAMILY_SOCIAL)
 
     requested = {_concept(v) for v in (filters or {}).values() if isinstance(v, str)}
     protected = _protected_values(hints)
@@ -544,10 +625,31 @@ def _c_dislike_penalty(
         hits.append(f"{attr}={val}")
 
     if not hits:
-        return Component("dislike_penalty", 0.0, None)
+        return Component("dislike_penalty", 0.0, None, family=FAMILY_SOCIAL)
 
     delta = -min(W_DISLIKE_PENALTY * len(hits), W_DISLIKE_PENALTY)
-    return Component("dislike_penalty", round(delta, 4), None)
+    return Component("dislike_penalty", round(delta, 4), None, family=FAMILY_SOCIAL)
+
+
+def _c_graph_affinity(article: dict, graph_scores: dict, reasons: dict) -> Component:
+    """
+    The graph model's score for this article, with its verified reason.
+
+    `graph_scores` and `reasons` are keyed by article_id and were produced in
+    one batch for the whole candidate set, so this is a dictionary lookup.
+
+    The reason, when present, has passed the structural and factual gates: the
+    path exists in the graph the model was trained on, and every hop matches a
+    row in PostgreSQL. It is a template filled with verified values, never
+    generated text, so the hallucination checker can treat it as a factual
+    claim like any other reason on the card.
+    """
+    aid = str(article.get("article_id", ""))
+    score = graph_scores.get(aid)
+    if score is None:
+        return Component("graph_affinity", 0.0, None, family=FAMILY_GRAPH)
+    return Component("graph_affinity", round(W_GRAPH * float(score), 4),
+                     reasons.get(aid), family=FAMILY_GRAPH)
 
 
 def _c_semantic(article: dict, max_score: float) -> Component:
@@ -558,10 +660,10 @@ def _c_semantic(article: dict, max_score: float) -> Component:
     """
     raw = article.get("_score")
     if raw is None:
-        return Component("semantic_relevance", round(W_SEMANTIC * 0.5, 4), None)
+        return Component("semantic_relevance", round(W_SEMANTIC * 0.5, 4), None, family=FAMILY_SOCIAL)
     if max_score <= 0:
-        return Component("semantic_relevance", 0.0, None)
-    return Component("semantic_relevance", round(W_SEMANTIC * (float(raw) / max_score), 4), None)
+        return Component("semantic_relevance", 0.0, None, family=FAMILY_SOCIAL)
+    return Component("semantic_relevance", round(W_SEMANTIC * (float(raw) / max_score), 4), None, family=FAMILY_SOCIAL)
 
 
 # ── Main ranker ───────────────────────────────────────────────────────────────
@@ -594,6 +696,13 @@ class PersonalizedRanker:
         cache = await get_stats_cache()
         user_mult, stats_mult = _blend_weights(hints)
 
+        # ── Graph signal, computed once for the whole candidate set ──────────
+        # Scoring and reason discovery are both batched here rather than per
+        # candidate: the model pass is one matmul and gate 2 is two queries, so
+        # doing it per item would turn a few milliseconds into dozens of round
+        # trips. Any failure leaves both dicts empty and the component silent.
+        graph_scores, graph_reasons = await self._graph_signal(candidates, hints)
+
         max_sem = 0.0
         for c in candidates:
             s = c.get("_score")
@@ -608,6 +717,9 @@ class PersonalizedRanker:
         garment_pcts = hints.get("garment_pcts", {}) or {}
         pattern_pcts = hints.get("pattern_pcts", {}) or {}
         section_pcts = hints.get("section_pcts", {}) or {}
+
+        # Sample size behind every percentage the affinity reasons quote.
+        n_purchases = int(hints.get("total_purchases", 0) or 0)
 
         top_colours = hints.get("top_colours", []) or []
         top_types   = hints.get("top_product_types", []) or []
@@ -625,25 +737,27 @@ class PersonalizedRanker:
                 _c_attribute_affinity(
                     "colour_affinity", art.get("colour_group_name"), colour_pcts,
                     top_colours, W_USER_FIT["colour_affinity"], "colour", "colour",
+                    n_purchases,
                 ),
                 _c_attribute_affinity(
                     "type_affinity", art.get("product_type_name"), type_pcts,
                     top_types, W_USER_FIT["type_affinity"], "product type", "type",
+                    n_purchases,
                 ),
                 _c_attribute_affinity(
                     "garment_affinity", art.get("garment_group_name"), garment_pcts,
                     list(garment_pcts.keys()), W_USER_FIT["garment_affinity"],
-                    "category", "garment",
+                    "category", "garment", n_purchases,
                 ),
                 _c_attribute_affinity(
                     "pattern_affinity", art.get("graphical_appearance_name"), pattern_pcts,
                     list(pattern_pcts.keys()), W_USER_FIT["pattern_affinity"],
-                    "pattern", "pattern",
+                    "pattern", "pattern", n_purchases,
                 ),
                 _c_attribute_affinity(
                     "section_affinity", art.get("section_name"), section_pcts,
                     list(section_pcts.keys()), W_USER_FIT["section_affinity"],
-                    "section", "section",
+                    "section", "section", n_purchases,
                 ),
                 _c_price_fit(art, hints),
                 _c_gender_fit(art, hints),
@@ -667,6 +781,7 @@ class PersonalizedRanker:
                 _c_semantic(art, max_sem),
                 *user_components,
                 *stat_components,
+                _c_graph_affinity(art, graph_scores, graph_reasons),
                 _c_dislike_penalty(art, penalty, filters, hints),
             ]
 
@@ -675,6 +790,62 @@ class PersonalizedRanker:
 
         scored.sort(key=lambda s: s.score, reverse=True)
         return scored
+
+    @staticmethod
+    async def _graph_signal(candidates: list, hints: dict) -> tuple[dict, dict]:
+        """
+        (scores, reasons) for the candidate set, both keyed by article_id.
+
+        Returns two empty dicts whenever the graph cannot contribute — no
+        artifacts on disk, no purchase history for this user, or any error at
+        all. The ranker's other 14 components are unaffected, which is the whole
+        contract: the graph improves the ranking when it is there and is
+        invisible when it is not.
+
+        Reasons that come back have passed the structural and factual gates:
+        the path exists in the graph the model was trained on, and every hop
+        matches a row in PostgreSQL. They are templates filled with verified
+        values, never generated text, so the hallucination checker can treat
+        them as factual claims like every other reason on the card.
+        """
+        purchased = (hints or {}).get("purchased_article_ids") or []
+        if not purchased:
+            return {}, {}
+
+        try:
+            from graph.service import GraphSignal
+            sig = GraphSignal.get()
+            if sig is None:
+                return {}, {}
+
+            user_rows = sig.rows_for(purchased)
+            if not user_rows:
+                return {}, {}
+
+            by_row = {}
+            for art in candidates:
+                row = sig.item_index.get(str(art.get("article_id", "")).strip())
+                if row is not None:
+                    by_row[row] = str(art["article_id"])
+            if not by_row:
+                return {}, {}
+
+            rows = list(by_row)
+            raw  = sig.score_candidates(user_rows, rows)
+            scores = {by_row[r]: v for r, v in raw.items()}
+
+            from text_rag.db.postgres_client import get_pool
+            pool = await get_pool()
+            async with pool.acquire() as conn:
+                sentences = await sig.reasons_for(user_rows, rows, conn)
+            reasons = {by_row[r]: s for r, s in sentences.items()}
+
+            print(f"[RANKER] graph signal: scored {len(scores)}/{len(candidates)} "
+                  f"candidates, {len(reasons)} with a verified reason")
+            return scores, reasons
+        except Exception as e:
+            print(f"[RANKER] graph signal skipped: {e}")
+            return {}, {}
 
     def select(
         self,
